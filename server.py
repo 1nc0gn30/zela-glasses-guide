@@ -13,6 +13,42 @@ from pathlib import Path
 
 DEFAULT_PORT = 8144
 DEFAULT_HOST = os.environ.get("ZELA_HOST", "127.0.0.1")
+
+_TRUSTED_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _is_trusted_host(value) -> bool:
+    """True only for loopback Host headers (DNS-rebinding guard)."""
+    if not value:
+        return False
+    host = str(value).split("@")[-1].split(",")[0].strip()
+    if host.startswith("["):
+        return host[1:].split("]")[0].lower() in _TRUSTED_HOSTS
+    try:
+        import ipaddress as _ip
+        candidate = host.split(":")[0] if host.count(":") == 1 and "." in host else host
+        if _ip.ip_address(candidate).is_loopback:
+            return True
+    except ValueError:
+        pass
+    return host.split(":")[0].strip().lower() in _TRUSTED_HOSTS
+
+
+def _is_local_origin(origin) -> bool:
+    """True for no Origin (non-browser clients) or a localhost origin."""
+    if not origin:
+        return True
+    try:
+        from urllib.parse import urlparse
+        u = urlparse(origin)
+    except ValueError:
+        return False
+    return u.scheme in ("http", "https") and (u.hostname or "") in _TRUSTED_HOSTS
+
+
+def _cors_origin(handler) -> str:
+    origin = handler.headers.get("Origin")
+    return origin if origin and _is_local_origin(origin) else "http://127.0.0.1"
 DEFAULT_TAILSCALE_IP = os.environ.get("ZELA_TAILSCALE_IP", "<tailscale-ip>")
 BASE_DIR = Path(__file__).resolve().parent
 PUBLIC_DIR = BASE_DIR / "public"
@@ -63,10 +99,54 @@ guide:
 """
 
 class ZelaGuideHandler(http.server.SimpleHTTPRequestHandler):
+    server_version = "ZelaGuide"
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(PUBLIC_DIR), **kwargs)
 
+    def end_headers(self):
+        # Hardened on every response. No X-Frame-Options on purpose: it cannot
+        # express an allowlist and SAMEORIGIN would break the first-party
+        # Studio embed on :3000; the CSP frame-ancestors allowlist is the policy.
+        # NOTE: script/style 'unsafe-inline' covers this page's own first-party
+        # app logic (audited: no eval, no remote code, scripts same-origin).
+        # Google Fonts allowlisted for JetBrains Mono / Space Grotesk / Syne.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "img-src 'self' data:; "
+            "font-src 'self' data: https://fonts.gstatic.com; "
+            "connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; "
+            "frame-ancestors 'self' http://127.0.0.1:3000 http://localhost:3000 http://127.0.0.1:* http://localhost:* https://zoth.nullai.tech; "
+            "base-uri 'self'; "
+            "object-src 'none'"
+        )
+        super().end_headers()
+
+    def _deny_non_loopback_host(self) -> bool:
+        """Reject DNS-rebinding style Host headers with 403. True when denied."""
+        if not _is_trusted_host(self.headers.get("Host", "")):
+            body = b'{"error": "Forbidden: non-loopback Host header"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
+
+    def list_directory(self, path):
+        # Never render directory listings: information disclosure.
+        self.send_error(404, "File not found")
+        return None
+
     def do_GET(self):
+        if self._deny_non_loopback_host():
+            return
         clean_path = self.path.split("?")[0].rstrip("/")
         if clean_path in ("/health", "/api/health"):
             self._send_json({
@@ -114,7 +194,8 @@ class ZelaGuideHandler(http.server.SimpleHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+        self.send_header("Vary", "Origin")
         self.end_headers()
         self.wfile.write(body)
 
